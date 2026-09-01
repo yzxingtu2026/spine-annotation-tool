@@ -161,7 +161,10 @@ class MainWindow(QMainWindow):
 
         # Dataset controls
         right_layout.addWidget(self._create_section_label("数据集"))
-        self._btn_open_dataset = QPushButton("打开 YOLO 数据集")
+        self._btn_open_dataset = QPushButton("打开数据集")
+        self._btn_open_dataset.setToolTip(
+            "支持 YOLO 数据集目录，或直接包含图片的普通目录（labels 可选）"
+        )
         self._btn_open_dataset.clicked.connect(self._open_dataset)
         right_layout.addWidget(self._btn_open_dataset)
 
@@ -712,9 +715,9 @@ class MainWindow(QMainWindow):
     # --- Dataset Operations ---
 
     def _open_dataset(self):
-        """用户主动选择 YOLOv5/v8 数据集目录。"""
+        """用户主动选择数据集目录（YOLO 结构或纯图片目录）。"""
         dir_path = QFileDialog.getExistingDirectory(
-            self, "选择 YOLO 数据集目录",
+            self, "选择数据集目录（YOLO 数据集或纯图片目录）",
             self._settings.value(self.SETTINGS_LAST_DATASET, str(Path.home())),
         )
         if not dir_path:
@@ -722,7 +725,7 @@ class MainWindow(QMainWindow):
         self._load_dataset(dir_path)
 
     def _load_dataset(self, dir_path: str, *, silent_invalid: bool = False) -> bool:
-        """加载指定路径的 YOLO 数据集（共用：用户主动打开 & 启动自动恢复）。
+        """加载指定路径的数据集（YOLO 结构或纯图片目录；共用：用户主动打开 & 启动自动恢复）。
 
         Args:
             silent_invalid: True 时，校验失败不弹窗（用于启动恢复，避免打扰）

@@ -16,6 +16,9 @@ from .models import (
     to_export_class_id,
 )
 
+# 支持的图片扩展名（大小写不敏感），validate/scan 共用
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
+
 
 class YOLOConverter:
     """Convert between YOLO formats and internal annotation model."""
@@ -31,8 +34,13 @@ class YOLOConverter:
         self.class_names = class_names or VERTEBRA_CLASSES.copy()
 
     def validate_dataset(self, dataset_root: str) -> Tuple[bool, str]:
-        """Validate if directory is a valid YOLO dataset.
-        
+        """Validate if directory is a loadable dataset.
+
+        支持三种目录形态：
+        1. YOLO 数据集根目录（含 train/valid/test，各自带 images/ 子目录）
+        2. 单分片目录（含 images/ 子目录）
+        3. 纯图片目录（目录下直接放置图片，labels 可选）
+
         Returns: (is_valid, message)
         """
         root = Path(dataset_root)
@@ -49,50 +57,63 @@ class YOLOConverter:
             for s in splits:
                 img_dir = root / s / "images"
                 if img_dir.exists():
-                    count = len(list(img_dir.glob("*.jpg"))) + len(list(img_dir.glob("*.png")))
+                    count = len(self._iter_images(img_dir))
                     found.append(f"{s}: {count} 张")
             if not found:
-                return False, "在 train/valid/test 目录下未找到图片（支持 .jpg/.png）"
+                return False, f"在 train/valid/test 目录下未找到图片（支持 {'/'.join(IMAGE_EXTENSIONS)}）"
             return True, f"检测到数据集结构: {', '.join(found)}"
-        else:
-            # Check if it's a single split directory
-            img_dir = root / "images"
-            if img_dir.exists():
-                count = len(list(img_dir.glob("*.jpg"))) + len(list(img_dir.glob("*.png")))
-                if count > 0:
-                    return True, f"检测到单分片目录，包含 {count} 张图片"
-            # Check if images are directly in this dir
-            jpg_count = len(list(root.glob("*.jpg")))
-            png_count = len(list(root.glob("*.png")))
-            if jpg_count + png_count > 0:
-                return False, (
-                    f"目录中有 {jpg_count + png_count} 张图片，但不符合 YOLO 数据集格式。\n\n"
-                    "期望格式：\n"
-                    "  根目录/\n"
-                    "    train/images/ + train/labels/\n"
-                    "    valid/images/ + valid/labels/\n"
-                    "    test/images/ + test/labels/\n\n"
-                    "或者单分片：\n"
-                    "  目录/\n"
-                    "    images/\n"
-                    "    labels/"
-                )
-            return False, (
-                "不是有效的 YOLO 数据集目录。\n\n"
-                "期望格式：\n"
-                "  根目录/\n"
-                "    train/images/ + train/labels/\n"
-                "    valid/images/ + valid/labels/\n"
-                "    test/images/ + test/labels/\n\n"
-                "或者单分片：\n"
-                "  目录/images/ + 目录/labels/"
+
+        # 单分片目录：目录/images/
+        img_dir = root / "images"
+        if img_dir.exists():
+            count = len(self._iter_images(img_dir))
+            if count > 0:
+                return True, f"检测到单分片目录，包含 {count} 张图片"
+
+        # 纯图片目录：目录下直接放置图片，labels 可选
+        flat_count = len(self._iter_images(root))
+        if flat_count > 0:
+            return True, (
+                f"检测到纯图片目录: {flat_count} 张图片"
+                f"（无 YOLO 结构，labels 可选，可直接标注）"
             )
+
+        return False, (
+            "不是有效的数据集目录。\n\n"
+            "支持的目录结构：\n"
+            "  1. YOLO 数据集根目录：\n"
+            "    根目录/\n"
+            "      train/images/ + train/labels/\n"
+            "      valid/images/ + valid/labels/\n"
+            "      test/images/ + test/labels/\n"
+            "  2. 单分片目录：\n"
+            "    目录/images/ (+ 目录/labels/)\n"
+            "  3. 纯图片目录：\n"
+            "    目录/（直接包含图片文件，labels 可选）\n\n"
+            f"支持的图片格式: {'/'.join(IMAGE_EXTENSIONS)}"
+        )
+
+    @staticmethod
+    def _iter_images(dir_path: Path) -> List[Path]:
+        """返回目录下（不递归）所有受支持的图片文件，按文件名排序。"""
+        if not dir_path.exists() or not dir_path.is_dir():
+            return []
+        return sorted(
+            (
+                p for p in dir_path.iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            ),
+            key=lambda p: p.name,
+        )
 
     def scan_dataset(self, dataset_root: str) -> List[dict]:
         """Scan dataset and return list of image info (without loading pixels).
-        
-        Auto-detects: if selected dir contains train/valid/test, use as root.
-        If selected dir IS a split (contains images/), scan directly.
+
+        Auto-detects:
+        - 若选中目录含 train/valid/test，作为根目录
+        - 若选中目录本身是分片（含 images/），直接扫描
+        - 若选中目录为纯图片目录（图片直接平铺），按平铺数据集扫描，
+          split 为空串，labels 为同目录同名 .txt（可选）
         """
         root = Path(dataset_root)
         result = []
@@ -103,15 +124,18 @@ class YOLOConverter:
 
         if is_root:
             scan_dirs = [(root / s / "images", root / s / "labels", s) for s in splits]
-        else:
+        elif (root / "images").exists():
             # Assume selected dir is already a split directory
             scan_dirs = [(root / "images", root / "labels", root.name)]
+        else:
+            # 纯图片目录：图片直接平铺，labels 可选
+            scan_dirs = [(root, root, "")]
 
         for images_dir, labels_dir, split_name in scan_dirs:
             if not images_dir.exists():
                 continue
 
-            for img_path in sorted(images_dir.glob("*.jpg")):
+            for img_path in self._iter_images(images_dir):
                 img_abs = str(img_path.resolve())
                 img_rel = str(img_path.resolve().relative_to(root.resolve())).replace("\\", "/")
                 label_path = labels_dir / (img_path.stem + ".txt")
