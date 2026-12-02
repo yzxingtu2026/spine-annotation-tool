@@ -691,13 +691,11 @@ class MainWindow(QMainWindow):
             QKeySequence("Ctrl+Shift+Backspace"): self._clear_current_image,
             # 标记难点
             QKeySequence("M"): self._toggle_flag_current,
-            # AI 推理预标注
-            QKeySequence("Ctrl+I"): self._run_inference,
             # 跳到下一张 / 上一张未标注图片（断点续标核心快捷键）
             QKeySequence("Ctrl+N"): self._jump_to_next_unannotated,
             QKeySequence("Ctrl+B"): self._jump_to_prev_unannotated,
-            # 帮助快捷键
-            QKeySequence("F1"): self._show_shortcut_help,
+            # 注意：Ctrl+I（AI 推理）与 F1（快捷键帮助）由菜单栏 QAction 注册，
+            # 此处不可重复注册，否则 Qt 判定为歧义快捷键导致两者都不触发
         }
         for key, callback in shortcuts.items():
             shortcut = QShortcut(key, self)
@@ -937,6 +935,10 @@ class MainWindow(QMainWindow):
         """Navigate to a specific image (lazy load on demand)."""
         if not (0 <= index < len(self._image_infos)):
             return
+
+        # 切换前对上一张执行等效 Ctrl+S 的自动保存（仅在有未保存修改时触发）
+        if index != self._current_index:
+            self._auto_save_before_switch()
 
         # 切换前持久化当前张 OBB 几何到 cache（仅防编辑丢失，不算正式保存）
         if self._current_index >= 0 and self._current_annotation and self._current_annotation.modified:
@@ -1465,6 +1467,72 @@ class MainWindow(QMainWindow):
 
     # --- Save Operations ---
 
+    def _check_save_rules(self, annotation: ImageAnnotation) -> Optional[tuple]:
+        """校验保存规则（数量上下限 / S1 数量），Ctrl+S 与切图自动保存共用。
+
+        返回 None 表示通过；否则返回 (原因, 建议) 二元组，原因可直接拼接为
+        “当前图片{原因}。”或“上一张《xx》因{原因}未自动保存”。
+        """
+        ann_count = len(annotation.annotations)
+        if self._save_min_count_enabled:
+            min_count = max(1, int(self._save_min_count_value))
+            if ann_count < min_count:
+                return (
+                    f"标注数量为 {ann_count}，少于设置要求的 {min_count}",
+                    '请补充标注，或在“工具 -> 通用设置”中调整该规则。',
+                )
+
+        if self._save_max_count_enabled:
+            max_count = max(1, int(self._save_max_count_value))
+            if ann_count > max_count:
+                return (
+                    f"标注数量为 {ann_count}，超过设置限制的 {max_count}",
+                    '请删除多余标注，或在“工具 -> 通用设置”中调整该规则。',
+                )
+
+        # 校验 S1 数量：每张图片只能有 0-1 个 S1
+        s1_count = sum(
+            1 for ann in annotation.annotations
+            if ann.class_id == 18
+        )
+        if s1_count > 1:
+            return (
+                f"存在 {s1_count} 个 S1 标注",
+                "每张图片最多只能有 1 个 S1（髅椎）标注，请删除多余的 S1。",
+            )
+        return None
+
+    def _auto_save_before_switch(self):
+        """切图前对上一张执行等效 Ctrl+S 的静默自动保存。
+
+        - 仅当上一张存在未保存修改（modified）时触发；
+        - 校验规则与 Ctrl+S 完全一致：通过则静默保存并更新列表状态；
+        - 不通过则弹窗告知原因（仅确定按钮，不阻塞切图），
+          保留 modified 状态与 cache 几何检查点；
+        - 未设置输出目录：不保存不弹窗，维持 cache 检查点行为。
+        """
+        if not (self._current_annotation and self._current_annotation.modified):
+            return
+        if not self._output_dir:
+            self.statusBar().showMessage(
+                "未设置输出目录，当前图片未自动保存（编辑已缓存）", 5000
+            )
+            return
+        rule_violation = self._check_save_rules(self._current_annotation)
+        if rule_violation is None:
+            self._save_current(silent=True)
+            name = Path(self._current_annotation.image_path).name
+            self.statusBar().showMessage(f"已自动保存上一张: {name}", 3000)
+            return
+        reason, _advice = rule_violation
+        name = Path(self._current_annotation.image_path).name
+        QMessageBox.information(
+            self, "自动保存提醒",
+            f"上一张《{name}》因{reason}未自动保存。\n"
+            "请稍后切回该图片补充修改并手动保存（Ctrl+S）。",
+            QMessageBox.Ok,
+        )
+
     def _save_current(self, silent: bool = False):
         """Save current image annotations."""
         if not self._image_infos or not self._output_dir:
@@ -1475,45 +1543,18 @@ class MainWindow(QMainWindow):
         if not self._current_annotation:
             return
 
-        if self._save_min_count_enabled:
-            ann_count = len(self._current_annotation.annotations)
-            min_count = max(1, int(self._save_min_count_value))
-            if ann_count < min_count:
-                if not silent:
-                    QMessageBox.warning(
-                        self, "保存失败",
-                        f"当前图片标注数量为 {ann_count}，少于设置要求的 {min_count}。\n"
-                        '请补充标注，或在“工具 -> 通用设置”中调整该规则。'
-                    )
-                return
-        
-        if self._save_max_count_enabled:
-            ann_count = len(self._current_annotation.annotations)
-            max_count = max(1, int(self._save_max_count_value))
-            if ann_count > max_count:
-                if not silent:
-                    QMessageBox.warning(
-                        self, "保存失败",
-                        f"当前图片标注数量为 {ann_count}，超过设置限制的 {max_count}。\n"
-                        '请删除多余标注，或在“工具 -> 通用设置”中调整该规则。'
-                    )
-                return
-
-        info = self._image_infos[self._current_index]
-
-        # 校验 S1 数量：每张图片只能有 0-1 个 S1
-        s1_count = sum(
-            1 for ann in self._current_annotation.annotations
-            if ann.class_id == 18
-        )
-        if s1_count > 1:
+        # 校验规则与切图自动保存共用（数量上下限 / S1 数量）
+        rule_violation = self._check_save_rules(self._current_annotation)
+        if rule_violation is not None:
             if not silent:
+                reason, advice = rule_violation
                 QMessageBox.warning(
                     self, "保存失败",
-                    f"当前图片存在 {s1_count} 个 S1 标注。\n"
-                    "每张图片最多只能有 1 个 S1（髅椎）标注，请删除多余的 S1。"
+                    f"当前图片{reason}。\n{advice}"
                 )
             return
+
+        info = self._image_infos[self._current_index]
 
         # Compute split-aware output directory
         split = info.get("split", "")
